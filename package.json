@@ -1,7 +1,7 @@
 {
   "name": "cerne-scanner",
-  "version": "0.4.1",
-  "updated": "2026.09.30.1227",
+  "version": "0.5.0",
+  "updated": "2026.11.30.1644",
   "description": "Detecta folhas em fotografias, corrige perspectiva e devolve documentos em PNG, JPEG, WebP, PDF, bytes, Base64 ou Data URL usando somente CPU.",
   "type": "module",
   "main": "./dist/index.cjs",
@@ -46,13 +46,12 @@
   "author": "devAlphaSystem",
   "license": "MIT",
   "scripts": {
-    "build": "tsup ./src/index.ts --no-config --format esm,cjs --dts --sourcemap --clean --no-splitting --platform node --target node20 --out-dir dist && tsup ./src/cli.ts --no-config --format esm --sourcemap --no-splitting --platform node --target node20 --out-dir dist",
+    "build": "tsup ./src/index.ts --no-config --format esm,cjs --dts --sourcemap --clean --no-splitting --shims --platform node --target node20 --out-dir dist && tsup ./src/cli.ts --no-config --format esm --sourcemap --no-splitting --shims --platform node --target node20 --out-dir dist && tsup ./src/opencv-worker.ts --no-config --format cjs --sourcemap --no-splitting --shims --platform node --target node20 --out-dir dist",
+    "build:wasm": "npx --yes -p wabt@1.0.37 node scripts/build-wasm.mjs",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "bench:fixtures": "node bench/fixtures.mjs",
-    "bench": "node --expose-gc bench/run.mjs",
     "security:audit": "npm audit --audit-level=low",
     "check": "tsc --noEmit && eslint . && prettier --check . && npm run build",
     "prepack": "npm run check"
@@ -60,16 +59,16 @@
   "dependencies": {
     "@opencvjs/node": "5.0.0-release.2",
     "pdf-lib": "^1.17.1",
-    "sharp": "^0.35.5"
+    "sharp": "^0.35.6"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@types/node": "^26.6.3",
-    "eslint": "^10.11.0",
-    "prettier": "3.9.9",
-    "tsup": "^8.5.1",
+    "@types/node": "^26.6.11",
+    "eslint": "^10.16.0",
+    "prettier": "3.10.1",
+    "tsup": "^9.0.0",
     "typescript": "~5.9.3",
-    "typescript-eslint": "^8.71.0"
+    "typescript-eslint": "^8.74.0"
   },
   "overrides": {
     "esbuild": "0.27.2"

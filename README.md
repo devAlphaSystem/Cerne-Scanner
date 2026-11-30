@@ -2,11 +2,11 @@
 
 Biblioteca e CLI para localizar uma folha em uma fotografia, corrigir a perspectiva e gerar PNG, JPEG, WebP ou PDF. O processamento é local, orientado a CPU e voltado a Node.js; não há serviço HTTP, interface web, OCR ou armazenamento embutido.
 
-O pipeline aceita caminho local, URL HTTP(S) sem credenciais, bytes em memória, `Readable` do Node.js ou qualquer `AsyncIterable<Uint8Array>`. A imagem é validada, orientada por EXIF, analisada pelo OpenCV.js, corrigida por homografia e codificada com `sharp`/libvips e, no caso de PDF, `pdf-lib`.
+O pipeline aceita caminho local, URL HTTP(S) sem credenciais, bytes em memória, `Readable` do Node.js ou qualquer `AsyncIterable<Uint8Array>`. A imagem é validada, orientada por EXIF, analisada pelo OpenCV.js, corrigida por homografia e codificada com `sharp`/libvips e, no caso de PDF, `pdf-lib`. O realce de contraste (CLAHE) e a compressão do PNG rodam em worker threads do Node.js; depois de `warmupScanner()`, a detecção e a correção de perspectiva também repartem o trabalho do OpenCV.js entre worker threads, com o mesmo resultado. Onde worker threads não podem iniciar, como no modelo de permissões do Node.js sem `--allow-worker`, esse trabalho fica na thread principal e no libvips.
 
 ## Recursos principais
 
-- Detecção automática por contornos e, quando necessário, segmentos de linha.
+- Detecção automática por contornos e, quando nenhum contorno serve e a foto mostra só a folha, uso do quadro inteiro como documento parcial.
 - Cantos manuais em coordenadas da imagem já orientada por EXIF.
 - Perfis `fast`, `balanced` e `accurate`, com limites próprios de resolução e tempo.
 - Saídas PNG, JPEG, WebP e PDF como `Buffer`, Base64 ou Data URL.
@@ -15,7 +15,7 @@ O pipeline aceita caminho local, URL HTTP(S) sem credenciais, bytes em memória,
 - Resultados estruturados com status, confiança, avisos, métricas por etapa e códigos de erro estáveis.
 - Limites configuráveis de bytes de entrada, pixels de origem, pixels de saída e duração.
 - Entrada em stream com política explícita de armazenamento: `memory`, `file` ou `auto`.
-- Cancelamento com `AbortSignal`, aquecimento do OpenCV e liberação do cache do `sharp`.
+- Cancelamento com `AbortSignal`, aquecimento do OpenCV e das worker threads, e liberação do cache do `sharp` e das threads.
 
 ## Requisitos e instalação
 
@@ -126,8 +126,8 @@ O ponto de entrada do pacote exporta:
 
 - `scanDocument`: pipeline completo de digitalização.
 - `detectDocument`: somente localização e avaliação da borda.
-- `warmupScanner`: inicialização antecipada do OpenCV compartilhado.
-- `releaseScannerResources`: limpeza dos caches do `sharp` ao fim de um lote.
+- `warmupScanner`: inicialização antecipada do OpenCV compartilhado e das worker threads.
+- `releaseScannerResources`: limpeza dos caches do `sharp` e encerramento das worker threads ao fim de um lote.
 - Tipos TypeScript de entrada, opções, detecção, saída, metadados, status e erros.
 
 A referência detalhada está em [docs/API.md](docs/API.md).
@@ -138,7 +138,6 @@ A referência detalhada está em [docs/API.md](docs/API.md).
 - [Referência da API](docs/API.md)
 - [Referência da CLI](docs/CLI.md)
 - [Exemplos de integração](docs/EXEMPLOS.md)
-- [Benchmark e regressão](bench/README.md)
 
 ## Estrutura do repositório
 
@@ -150,7 +149,6 @@ src/
   geometry/     validação de cantos e dimensões de saída
   output/       realce e codificação
   processing/   correção de perspectiva
-bench/          fixtures sintéticas e comparação de regressão
 docs/           documentação de uso e manutenção
 dist/           artefatos gerados ESM, CommonJS, CLI e declarações
 ```

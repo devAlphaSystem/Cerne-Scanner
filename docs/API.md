@@ -95,7 +95,7 @@ Com `manualCorners`, a função valida os pontos e não decodifica um raster de 
 
 O perfil padrão é `balanced`. Valores explícitos das quatro opções substituem o padrão do perfil, desde que estejam na faixa aceita.
 
-`fast` usa menos mapas e candidatos; `balanced` amplia a análise e refina o candidato; `accurate` adiciona limiar adaptativo, mais simplificações de contorno e interpolação cúbica no warp. A busca por linhas é sempre executada em `accurate`; em `fast` e `balanced`, ela ocorre quando o melhor contorno pontua abaixo de 0,72 ou não existe.
+`fast` usa menos mapas e candidatos; `balanced` amplia a análise e refina o candidato; `accurate` adiciona limiar adaptativo, mais simplificações de contorno e interpolação cúbica no warp. Em todos os perfis, os candidatos vêm dos contornos dos mapas de borda. Quando nenhum contorno atinge `minConfidence`, ou quando o melhor deles cobre a maior parte da imagem e toca o quadro, a imagem inteira é avaliada como documento parcial (`allowFrameFallback`). `manualCorners` dispensa a detecção.
 
 ### Tabela completa
 
@@ -163,7 +163,7 @@ A política não se aplica a `Buffer`, `Uint8Array`, `ArrayBuffer`, caminho loca
 - O diretório é `streamTempDirectory` quando informado e, caso contrário, o diretório temporário do sistema. O caminho é resolvido para absoluto na validação de opções; o diretório precisa existir, e um diretório inutilizável produz `RESOURCE_LIMIT` em vez de gravar em outro lugar silenciosamente.
 - A remoção acontece no `finally` de `scanDocument` e `detectDocument`, portanto também em erro, `TIMEOUT`, `ABORTED`, falha de decodificação e `not_found`.
 - Caminhos fornecidos pelo chamador nunca são removidos, e nenhum caminho temporário aparece em resultados, avisos ou mensagens de erro.
-- Enquanto o temporário existe, o `sharp` lê diretamente dele: o documento não é materializado no processo apenas para ser decodificado. A exceção é o WebP: o carregador do libvips decodifica preguiçosamente e mantém o descritor do arquivo aberto, e um descritor retido impede a remoção do temporário no Windows. Nesse formato o temporário é lido de volta e removido antes da decodificação, ao custo do tamanho comprimido do arquivo — na ordem de 1% do raster RGBA que a decodificação materializa de qualquer maneira.
+- Enquanto o temporário existe, o `sharp` lê diretamente dele: o documento não é materializado no processo apenas para ser decodificado. A exceção é o WebP: o carregador do libvips decodifica preguiçosamente e mantém o descritor do arquivo aberto, e um descritor retido impede a remoção do temporário no Windows. Nesse formato o temporário é lido de volta e removido antes da decodificação, ao custo do tamanho comprimido do arquivo — na ordem de 1% do raster RGB que a decodificação materializa de qualquer maneira.
 
 #### Compatibilidade
 
@@ -253,7 +253,7 @@ interface DetectionResult {
 | --------------------- | ---------------------------------------------------------------------------- |
 | `corners`             | Quatro cantos no espaço da imagem de origem orientada.                       |
 | `confidence`          | Nota normalizada de 0 a 1.                                                   |
-| `method`              | `contour`, `lines`, `frame` ou `manual`.                                     |
+| `method`              | `contour`, `frame` ou `manual`; `lines` existe no tipo, mas não é retornado. |
 | `areaRatio`           | Área do quadrilátero dividida pela área da origem.                           |
 | `edgeSupport`         | Fração das amostras de borda apoiadas pelo mapa de bordas.                   |
 | `touchesFrame`        | Algum canto está dentro de uma margem de 1,2% do menor eixo junto ao quadro. |
@@ -352,7 +352,20 @@ Mensagens são próprias para exibição/log operacional, mas não incluem a exc
 function warmupScanner(): Promise<void>;
 ```
 
-Inicializa antecipadamente o runtime OpenCV compartilhado. Diferente de `scanDocument` e `detectDocument`, essa função não transforma falha em resultado estruturado; sua Promise pode rejeitar se o runtime não carregar.
+Inicializa antecipadamente o runtime OpenCV compartilhado e, em paralelo, as worker threads do scanner:
+
+- até duas threads com runtime OpenCV próprio, que constroem mapas de borda e faixas da correção de perspectiva junto com a thread principal;
+- as threads do codificador, metade dos processadores lógicos e no máximo oito, que aplicam o CLAHE e comprimem o PNG.
+
+Os cantos detectados e os pixels de saída são os mesmos com ou sem as threads. Os bytes de um PNG podem diferir, porque as threads comprimem a imagem em faixas, com zlib nível 5, e o libvips a comprime de uma vez; o arquivo decodifica para os mesmos pixels. Em um lote de medição de 24 casos, 17 deles com saída PNG, o PNG das threads tem 1,2% mais bytes que o do libvips no total, de 0,3% menos a 5,2% mais por arquivo. Sem `warmupScanner()`, a detecção e a correção de perspectiva rodam só na thread principal, e as threads do codificador sobem na primeira digitalização que as usa. Threads ociosas não mantêm o processo vivo: um script ou a CLI termina sozinho quando o trabalho acaba.
+
+As threads têm custo de memória. No Windows com Node.js 24, `warmupScanner()` acrescenta cerca de 140 MiB de memória residente ao processo recém-importado. Cada thread do OpenCV tem um heap WebAssembly de 128 MiB e guarda a parte dele que já usou; o codificador guarda até duas áreas de memória compartilhada de até 64 MiB cada e a memória de trabalho de suas threads. A área de um trabalho guarda a imagem uma vez no PNG colorido, em tons de cinza ou sem realce e duas vezes nos demais casos, então uma saída JPEG colorida de 16 MP (cerca de 46 MiB por cópia) já passa do limite. Trabalhos acima desses limites não deixam memória nas threads: uma correção de perspectiva cujas faixas passariam de 64 MiB roda só na thread principal, e as threads do codificador que usaram uma área acima de 64 MiB encerram ao terminar o trabalho e sobem de novo na próxima digitalização.
+
+No mesmo lote de 24 casos, executado em duas passagens, o processo aquecido fica entre cerca de 390 e 470 MiB depois do lote. Saídas grandes abaixo dos limites pesam mais: em 40 digitalizações `accurate` seguidas com PNG de 16 MP, o processo fica entre cerca de 590 e 670 MiB entre uma digitalização e outra, com pico de cerca de 850 MiB; em 20 rodadas de 12 digitalizações `balanced` em paralelo, fica entre cerca de 400 e 530 MiB, com pico de cerca de 700 MiB.
+
+Threads que não podem iniciar, por exemplo no modelo de permissões do Node.js sem `--allow-worker`, não fazem a Promise rejeitar: o trabalho delas fica na thread principal e no libvips, com os mesmos cantos e pixels.
+
+Diferente de `scanDocument` e `detectDocument`, essa função não transforma falha em resultado estruturado; sua Promise pode rejeitar se o runtime OpenCV não carregar.
 
 Use-a no startup quando a latência da primeira digitalização não puder incluir o cold start:
 
@@ -366,7 +379,9 @@ await warmupScanner();
 function releaseScannerResources(): void;
 ```
 
-Limpa o cache de operações do `sharp` ao fim de um lote e restaura os limites anteriores do cache. O cache é global a todos os usos de `sharp` no processo. O heap WebAssembly do OpenCV permanece alocado e scans posteriores continuam funcionando.
+Limpa o cache de operações do `sharp` ao fim de um lote e restaura os limites anteriores do cache. O cache é global a todos os usos de `sharp` no processo.
+
+Também encerra as worker threads e devolve a memória delas ao sistema, com seus heaps WebAssembly e as áreas de memória compartilhadas do codificador, e descarta a memória dos kernels WebAssembly de detecção da thread principal. Depois do lote de 24 casos citado em `warmupScanner`, isso leva o processo para cerca de 190 a 225 MiB. Pode ser chamada com digitalizações em andamento: elas terminam nas threads do codificador e do OpenCV que já usam (o codificador ainda sobe threads para elas quando precisa), e essas threads encerram quando a última delas acaba. O heap WebAssembly do OpenCV da thread principal permanece alocado e scans posteriores continuam funcionando: as threads do codificador sobem de novo na próxima digitalização que as usa, e as do OpenCV no próximo `warmupScanner()`; até lá, a detecção e a correção de perspectiva rodam na thread principal.
 
 ```js
 try {

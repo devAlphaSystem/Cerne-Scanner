@@ -1,6 +1,9 @@
 # Dependencies and package-manager state
 node_modules/
 
+# Development
+dev/
+
 # Build artifacts
 dist/
 *.tgz
@@ -23,8 +26,3 @@ tmp/
 .vscode/
 .DS_Store
 Thumbs.db
-
-# Benchmark artifacts and private validation inputs
-bench/fixtures/
-bench/results/
-bench/private/

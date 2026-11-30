@@ -19,10 +19,10 @@ export interface ImageInfo {
 }
 
 /**
- * Describes an oriented RGBA raster and its mapping to source-image coordinates.
+ * Describes an oriented RGB raster and its mapping to source-image coordinates.
  */
 export interface DecodedImage extends ImageInfo {
-  /** Stores raw RGBA pixels in row-major order. */
+  /** Stores raw interleaved RGB pixels in row-major order. */
   data: Uint8Array;
   /** Reports the decoded region's horizontal origin in source-image pixels. */
   offsetX: number;
@@ -89,15 +89,15 @@ export async function inspectImage(input: LoadedInput, maxInputPixels: number): 
 }
 
 /**
- * Decodes validated image bytes into an oriented RGBA raster, optionally
+ * Decodes validated image bytes into an oriented RGB raster, optionally
  * restricting the source region and longest output dimension.
  *
  * @param {LoadedInput} input - The validated image bytes to decode.
  * @param {ImageInfo} info - The previously validated source format and dimensions.
  * @param {number} [maxDimension] - The maximum decoded width or height in pixels.
  * @param {ImageRegion} [region] - The source-image rectangle to decode.
- * @returns {Promise<DecodedImage>} Resolves with RGBA pixels and their source-coordinate mapping.
- * @throws {ScanFailure} If decoding fails or the raster does not match the requested dimensions and four-channel RGBA layout.
+ * @returns {Promise<DecodedImage>} Resolves with RGB pixels and their source-coordinate mapping.
+ * @throws {ScanFailure} If decoding fails or the raster does not match the requested dimensions and three-channel RGB layout.
  */
 export async function decodeImage(input: LoadedInput, info: ImageInfo, maxDimension?: number, region?: ImageRegion): Promise<DecodedImage> {
   const sourceWidth = region?.width ?? info.width;
@@ -112,8 +112,8 @@ export async function decodeImage(input: LoadedInput, info: ImageInfo, maxDimens
       .toColourspace("srgb");
     if (region !== undefined) pipeline = pipeline.extract(region);
     if (scale < 1) pipeline = pipeline.resize(targetWidth, targetHeight, { fit: "fill", kernel: sharp.kernel.lanczos3 });
-    const decoded = await pipeline.ensureAlpha().raw().toBuffer({ resolveWithObject: true });
-    if (decoded.info.width !== targetWidth || decoded.info.height !== targetHeight || decoded.info.channels !== 4) throw new ScanFailure("INVALID_IMAGE", "The decoded image dimensions did not match its validated metadata.");
+    const decoded = await pipeline.raw().toBuffer({ resolveWithObject: true });
+    if (decoded.info.width !== targetWidth || decoded.info.height !== targetHeight || decoded.info.channels !== 3) throw new ScanFailure("INVALID_IMAGE", "The decoded image dimensions did not match its validated metadata.");
     return {
       format: info.format,
       width: decoded.info.width,

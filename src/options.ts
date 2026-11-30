@@ -27,10 +27,12 @@ interface ProfileDefaults {
 /**
  * Bounds the corrected raster, which is what actually sizes the process.
  *
- * The output canvas is allocated twice at full size — once as an OpenCV matrix
- * in the WebAssembly heap and once as the copy handed to encoding — so every
- * megapixel here costs eight megabytes of peak memory. Since that heap only
- * ever grows, a single oversized scan raises the floor of a long-lived process
+ * Each output megapixel is held several times over at the peak of a scan: as
+ * the decoded source crop and its copy in the OpenCV heap, as the warped RGB
+ * raster, and as the enhanced raster and the shared memory the encoder works
+ * in. Measured on Windows with Node.js 24, that is roughly 20 to 40 megabytes
+ * per output megapixel, depending on the format. The OpenCV heap only ever
+ * grows, so a single oversized scan raises the floor of a long-lived process
  * for good, which makes a generous default expensive in a way that never shows
  * up in a one-shot command.
  *

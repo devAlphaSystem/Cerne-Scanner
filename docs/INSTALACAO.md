@@ -4,6 +4,7 @@
 
 - Node.js 20 ou superior, conforme `engines` do pacote.
 - Uma plataforma suportada pelo binário opcional do `sharp` instalado pelo gerenciador de pacotes.
+- WebAssembly SIMD é opcional. O V8 o oferece em x64 com SSE4.1 e em arm64, e a detecção e o realce usam kernels WebAssembly SIMD. Sem ele, a detecção usa as operações equivalentes do OpenCV e o realce roda no libvips, com os mesmos cantos e pixels e mais lento.
 - Memória compatível com o perfil e o limite de pixels de saída escolhidos.
 
 O CI atual executa verificação em Node.js 20, 22 e 24 sobre Ubuntu. A versão instalada de `sharp` declara Node.js `>=20.9.0`; na linha 20, use uma versão de patch atual em vez de uma versão inicial do Node 20.
@@ -59,18 +60,19 @@ Scripts declarados em `package.json`:
 | Script                   | Função                                                             |
 | ------------------------ | ------------------------------------------------------------------ |
 | `npm run build`          | Gera biblioteca ESM/CommonJS, tipos, source maps e CLI com `tsup`. |
+| `npm run build:wasm`     | Regenera os módulos WebAssembly a partir dos fontes `.wat`.        |
 | `npm run typecheck`      | Executa TypeScript sem emitir arquivos.                            |
 | `npm run lint`           | Executa ESLint.                                                    |
 | `npm run format`         | Reescreve arquivos com Prettier.                                   |
 | `npm run format:check`   | Confere formatação sem reescrever.                                 |
 | `npm run check`          | Typecheck, lint, formatação e build.                               |
-| `npm run bench:fixtures` | Gera as imagens sintéticas locais do benchmark.                    |
-| `npm run bench`          | Mede casos do benchmark com GC exposto.                            |
 | `npm run security:audit` | Executa auditoria de dependências com severidade mínima `low`.     |
 | `npm run prepack`        | Executa `check` antes de empacotar.                                |
 | `npm run prepare`        | Reaplica o patch local do Prettier via `patch-package`.            |
 
-Não há script de servidor ou watcher no manifesto atual. O CI verifica tipos, lint, formatação e build; o benchmark sintético é a verificação de regressão de resultado e desempenho disponível no repositório, mas não aparece no workflow de CI atual.
+Os kernels WebAssembly ficam em `src/output/clahe.wat`, `src/detection/morphology.wat` e `src/detection/smooth.wat`. Os módulos gerados, `src/output/clahe-wasm.ts` e `src/detection/kernels-wasm.ts`, são versionados, então `npm run build` não precisa de ferramenta WebAssembly. Depois de alterar um `.wat`, rode `npm run build:wasm`: ele executa `scripts/build-wasm.mjs` com o `wat2wasm` do pacote `wabt` 1.0.37 via `npx`, que baixa o pacote para o cache do npm na primeira execução e por isso precisa de rede uma vez.
+
+Não há script de servidor ou watcher no manifesto atual. O CI verifica tipos, lint, formatação e build.
 
 ### Patch do Prettier
 
@@ -97,6 +99,8 @@ dist/
   index.cjs.map
   cli.js
   cli.js.map
+  opencv-worker.cjs
+  opencv-worker.cjs.map
 ```
 
 `dist` é ignorado pelo Git deste repositório, mas é incluído no pacote publicado. A lista `files` do manifesto inclui:
@@ -105,7 +109,7 @@ dist/
 - `README.md`;
 - `LICENSE`.
 
-Os guias em `docs/` e os arquivos de benchmark permanecem no repositório, mas não são incluídos no pacote npm.
+Os guias em `docs/` permanecem no repositório, mas não são incluídos no pacote npm.
 
 Compile a partir de `src`; não mantenha correções paralelas diretamente nos artefatos gerados.
 

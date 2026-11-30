@@ -2,7 +2,10 @@ import eslint from "@eslint/js";
 import tseslint from "typescript-eslint";
 
 /**
- * Configures linting for TypeScript sources and benchmarks.
+ * Configures linting for TypeScript sources.
+ *
+ * Empty `catch` blocks are allowed because cleanup code ignores its own failures on purpose, so that a failing
+ * cleanup never replaces the primary result. The reason is documented in the JSDoc of each function that does it.
  */
 export default tseslint.config(
   {
@@ -19,23 +22,9 @@ export default tseslint.config(
       },
     },
     rules: {
+      "no-empty": ["error", { allowEmptyCatch: true }],
       "@typescript-eslint/consistent-type-imports": ["error", { prefer: "type-imports" }],
       "@typescript-eslint/no-unused-vars": ["error", { argsIgnorePattern: "^_", caughtErrorsIgnorePattern: "^_" }],
-    },
-  },
-  {
-    files: ["bench/**/*.mjs"],
-    languageOptions: {
-      globals: {
-        AbortController: "readonly",
-        Buffer: "readonly",
-        console: "readonly",
-        process: "readonly",
-        Response: "readonly",
-        setTimeout: "readonly",
-        TextEncoder: "readonly",
-        URL: "readonly",
-      },
     },
   },
 );

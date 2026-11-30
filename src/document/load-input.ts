@@ -25,8 +25,8 @@ const URI_SCHEME = /^[a-z][a-z0-9+.-]*:/i;
  * decoder away from the path entirely. The other formats are read eagerly and release the file on their own, so
  * they keep the zero-copy path.
  *
- * `bench/fixtures/photo-rotated.webp` is the regression fixture; re-probe this set after a sharp or libvips
- * upgrade, since which loaders decode lazily is a property of that library rather than of this one.
+ * Re-probe this set with a spooled WebP stream after a sharp or libvips upgrade, since which loaders decode
+ * lazily is a property of that library rather than of this one.
  */
 const FORMATS_DECODED_FROM_MEMORY: ReadonlySet<InputImageFormat> = new Set(["webp"]);
 
@@ -141,14 +141,32 @@ function advertisedSize(response: Response): bigint | null {
   }
 }
 
+/**
+ * Cancels a response body that will not be read, ignoring any failure of the cancellation.
+ *
+ * It runs on a path that already has an outcome, so a failing cancel must not replace it.
+ *
+ * @param {Response} response - The response whose body is no longer needed.
+ * @returns {Promise<void>} Resolves once the attempt settles, successfully or not.
+ */
 async function cancelResponseBody(response: Response): Promise<void> {
   try {
     await response.body?.cancel();
-  } catch {
-    // Cleanup must not replace the primary result.
-  }
+  } catch {}
 }
 
+/**
+ * Reads a remote response body into memory without exceeding the size limit.
+ *
+ * The `finally` block cancels a body that was not fully read and releases the reader. A failure of either step
+ * is ignored, so cleanup never replaces the returned bytes or the failure being thrown.
+ *
+ * @param {Response} response - The response whose body is read.
+ * @param {number} maxFileSizeBytes - The largest accepted body size.
+ * @param {AbortSignal | undefined} signal - The cancellation signal of the scan, if any.
+ * @returns {Promise<LoadedInput>} Resolves with the received bytes.
+ * @throws {ScanFailure} If the body is missing, exceeds `maxFileSizeBytes`, cannot be read, or the signal stops the read.
+ */
 async function readRemoteBody(response: Response, maxFileSizeBytes: number, signal: AbortSignal | undefined): Promise<LoadedInput> {
   const declared = advertisedSize(response);
   if (declared !== null && declared > BigInt(maxFileSizeBytes)) {
@@ -194,15 +212,11 @@ async function readRemoteBody(response: Response, maxFileSizeBytes: number, sign
       try {
         if (reader === null) await body.cancel();
         else await reader.cancel();
-      } catch {
-        // Cleanup must not replace the primary result.
-      }
+      } catch {}
     }
     try {
       reader?.releaseLock();
-    } catch {
-      // Cleanup must not replace the primary result.
-    }
+    } catch {}
   }
 }
 

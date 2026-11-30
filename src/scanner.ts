@@ -4,8 +4,10 @@ import { loadInput, type LoadedInput } from "./document/load-input";
 import { detectCorners } from "./detection/detect-document";
 import { ScanFailure } from "./errors";
 import { calculateOutputDimensions, cornersToArray, expandCorners, polygonArea, touchesImageFrame, validateCornersWithinImage } from "./geometry/points";
+import { getOpenCv } from "./opencv";
 import { InvalidOptionsError, resolveOptions, type ResolvedOptions } from "./options";
 import { encodeOutput, representOutput } from "./output/encode";
+import { acquireRasterPool, type RasterPool } from "./output/raster-pool";
 import { warpPerspective } from "./processing/warp-perspective";
 import { elapsedMilliseconds, startTimer, type MonotonicTimestamp } from "./timing";
 import type { DetectionMetadata, DetectionResult, DocumentCorners, DocumentDetection, EncodedScanData, OutputEncoding, ScanErrorInfo, ScanInput, ScanMetadata, ScanOptions, ScanOutputInfo, ScanResult, ScanStatus } from "./types";
@@ -50,10 +52,10 @@ function failureInfo(error: unknown): ScanErrorInfo {
  * already reports itself as partial.
  *
  * @param {DocumentDetection["method"]} method - The strategy that supplied the boundary.
- * @returns {boolean} `true` when the boundary was ranked by contour or line analysis.
+ * @returns {boolean} `true` when the boundary was ranked by contour analysis.
  */
 function isRankedMethod(method: DocumentDetection["method"]): boolean {
-  return method === "contour" || method === "lines";
+  return method === "contour";
 }
 
 /**
@@ -102,6 +104,7 @@ function scaleCorners(corners: DocumentCorners, detectionWidth: number, detectio
 async function prepareDetection(input: ScanInput, options: ResolvedOptions, guard: WorkGuard, slot: LoadedSlot): Promise<DetectionContext> {
   const loadStarted = startTimer();
   guard.check();
+  void getOpenCv().catch(() => undefined);
   const loaded = await loadInput(input, options.maxFileSizeBytes, {
     ...(options.requestHeaders === undefined ? {} : { requestHeaders: options.requestHeaders }),
     signal: guard.signal,
@@ -223,9 +226,7 @@ export async function detectDocument(input: ScanInput, suppliedOptions: Omit<Sca
 async function releaseLoaded(slot: LoadedSlot): Promise<void> {
   try {
     await slot.current?.cleanup();
-  } catch {
-    // Cleanup must not replace the primary result.
-  }
+  } catch {}
 }
 
 function regionAroundCorners(corners: DocumentCorners, width: number, height: number): ImageRegion {
@@ -300,9 +301,11 @@ export async function scanDocument<TEncoding extends OutputEncoding = "buffer">(
   let options: ResolvedOptions | undefined;
   let guard: WorkGuard | undefined;
   let context: DetectionContext | undefined;
+  let rasterWorkers: RasterPool | null = null;
   try {
     options = resolveOptions(suppliedOptions, "scan");
     guard = new WorkGuard(options, startedAt);
+    if (!guard.signal.aborted && (options.enhancement !== "none" || options.format === "png")) rasterWorkers = acquireRasterPool();
     context = await prepareDetection(input, options, guard, slot);
     if (context.detection === null) {
       return {
@@ -328,7 +331,7 @@ export async function scanDocument<TEncoding extends OutputEncoding = "buffer">(
 
     guard.check();
     const encodeStarted = startTimer();
-    const encoded = await encodeOutput(warped, options.enhancement, options.format, options.quality, dimensions.resolvedPaperSize);
+    const encoded = await encodeOutput(warped, options.enhancement, options.format, options.quality, dimensions.resolvedPaperSize, rasterWorkers, guard.signal);
     const encodeDurationMs = elapsedMilliseconds(encodeStarted);
     guard.check();
     const data = representOutput(encoded.bytes, encoded.mimeType, options.encoding) as EncodedScanData<TEncoding>;
@@ -364,6 +367,7 @@ export async function scanDocument<TEncoding extends OutputEncoding = "buffer">(
       error: failureInfo(error),
     };
   } finally {
+    rasterWorkers?.release();
     guard?.dispose();
     await releaseLoaded(slot);
   }

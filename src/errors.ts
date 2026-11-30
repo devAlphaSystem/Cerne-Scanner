@@ -22,3 +22,15 @@ export class ScanFailure extends Error {
     this.code = code;
   }
 }
+
+/**
+ * Normalizes a worker thread failure. A worker that ran out of heap, or whose task raised a `RangeError`, is
+ * reported as a `RangeError`, which a scan maps to `RESOURCE_LIMIT` like the same failure on the main thread.
+ *
+ * @param {unknown} error - The worker's `error` event value, or the error a task reported.
+ * @returns {Error} The failure to reject the task with.
+ */
+export function workerFailure(error: unknown): Error {
+  const failure = error instanceof Error ? error : new Error(String(error));
+  return (failure as { code?: unknown }).code === "ERR_WORKER_OUT_OF_MEMORY" ? new RangeError(failure.message, { cause: failure }) : failure;
+}

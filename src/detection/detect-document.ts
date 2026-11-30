@@ -3,21 +3,17 @@ import { arrayToCorners, cornersToArray, distance, orderCorners, polygonArea, to
 import { getOpenCv, type CvMat, type CvRuntime } from "../opencv";
 import type { ResolvedOptions } from "../options";
 import type { DecodedImage } from "../document/decode-image";
-import type { DetectionMethod, DocumentDetection, Point } from "../types";
+import type { DocumentDetection, Point } from "../types";
+import { buildEdgeMap, buildGradientMaps, type EdgeMapResult, type QuadSearch } from "./edge-chains";
+import { greyAndBlur } from "./kernels";
+import { acquireOpenCvPool, type OpenCvPool } from "./opencv-pool";
 
 interface Candidate {
   points: [Point, Point, Point, Point];
-  method: Exclude<DetectionMethod, "frame" | "manual">;
+  method: "contour";
   areaRatio: number;
   edgeSupport: number;
   score: number;
-}
-
-interface LineSegment {
-  start: Point;
-  end: Point;
-  length: number;
-  rho: number;
 }
 
 interface FittedLine {
@@ -26,10 +22,19 @@ interface FittedLine {
 }
 
 /**
+ * Describes a one-byte-per-pixel raster: an OpenCV matrix or a plain copy of one.
+ */
+interface Plane {
+  readonly data: Uint8Array;
+  readonly cols: number;
+  readonly rows: number;
+}
+
+/**
  * Describes the outcome of document-candidate analysis for one decoded image.
  */
 interface DetectionStats {
-  /** Reports how many contour, line, and frame candidates were evaluated. */
+  /** Reports how many contour and frame candidates were evaluated. */
   candidatesEvaluated: number;
   /** Provides the selected document detection, or `null` when none qualifies. */
   detection: DocumentDetection | null;
@@ -37,93 +42,20 @@ interface DetectionStats {
 
 const clamp = (value: number, minimum = 0, maximum = 1): number => Math.min(maximum, Math.max(minimum, value));
 
-function medianLuminance(gray: CvMat): number {
+function medianLuminance(blur: Plane): number {
+  const data = blur.data;
   const histogram = new Uint32Array(256);
-  for (const value of gray.data) histogram[value] = (histogram[value] ?? 0) + 1;
-  const middle = gray.rows * gray.cols * 0.5;
+  for (let index = 0; index < data.length; index += 1) {
+    const value = data[index] ?? 0;
+    histogram[value] = (histogram[value] ?? 0) + 1;
+  }
+  const middle = blur.rows * blur.cols * 0.5;
   let count = 0;
   for (let value = 0; value < histogram.length; value += 1) {
     count += histogram[value] ?? 0;
     if (count >= middle) return value;
   }
   return 127;
-}
-
-function closeEdges(cv: CvRuntime, source: CvMat, size: number): CvMat {
-  const result = new cv.Mat();
-  let kernel: CvMat | null = null;
-  let complete = false;
-  try {
-    kernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(size, size));
-    cv.morphologyEx(source, result, cv.MORPH_CLOSE, kernel, new cv.Point(-1, -1), 1, cv.BORDER_CONSTANT, cv.morphologyDefaultBorderValue());
-    complete = true;
-    return result;
-  } finally {
-    kernel?.delete();
-    if (!complete) result.delete();
-  }
-}
-
-function buildEdgeMaps(cv: CvRuntime, gray: CvMat, profile: ResolvedOptions["performance"]): { maps: CvMat[]; combined: CvMat } {
-  const owned: CvMat[] = [];
-  const maps: CvMat[] = [];
-  let combined: CvMat | null = null;
-  try {
-    const blur = new cv.Mat();
-    owned.push(blur);
-    cv.GaussianBlur(gray, blur, new cv.Size(5, 5), 0, 0, cv.BORDER_DEFAULT);
-
-    const median = medianLuminance(blur);
-    const adaptive = new cv.Mat();
-    owned.push(adaptive);
-    cv.Canny(blur, adaptive, Math.max(12, median * 0.1), Math.max(55, median * 0.34), 3, true);
-    maps.push(closeEdges(cv, adaptive, profile === "fast" ? 3 : 5));
-
-    if (profile !== "fast") {
-      const strong = new cv.Mat();
-      owned.push(strong);
-      cv.Canny(blur, strong, 45, 135, 3, true);
-      maps.push(closeEdges(cv, strong, 5));
-
-      const binary = new cv.Mat();
-      const binaryEdges = new cv.Mat();
-      owned.push(binary, binaryEdges);
-      cv.threshold(blur, binary, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
-      cv.Canny(binary, binaryEdges, 20, 80, 3, false);
-      maps.push(closeEdges(cv, binaryEdges, 5));
-    }
-
-    if (profile === "accurate") {
-      const local = new cv.Mat();
-      const localEdges = new cv.Mat();
-      owned.push(local, localEdges);
-      const blockSize = Math.min(51, Math.max(15, Math.round(Math.min(gray.rows, gray.cols) / 32) | 1));
-      cv.adaptiveThreshold(blur, local, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY, blockSize, 7);
-      cv.Canny(local, localEdges, 15, 60, 3, false);
-      maps.push(closeEdges(cv, localEdges, 7));
-    }
-
-    combined = cv.Mat.zeros(gray.rows, gray.cols, cv.CV_8UC1);
-    for (const map of maps) cv.bitwise_or(combined, map, combined);
-    return { maps, combined };
-  } catch (error) {
-    for (const map of maps) map.delete();
-    combined?.delete();
-    throw error;
-  } finally {
-    for (const mat of owned) mat.delete();
-  }
-}
-
-function matPoints(mat: CvMat): [Point, Point, Point, Point] | null {
-  if (mat.rows !== 4) return null;
-  const values = mat.data32S;
-  if (values.length < 8) return null;
-  try {
-    return cornersToArray(orderCorners([0, 1, 2, 3].map((index) => ({ x: values[index * 2] ?? Number.NaN, y: values[index * 2 + 1] ?? Number.NaN }))));
-  } catch {
-    return null;
-  }
 }
 
 function samplePixel(data: Uint8Array, width: number, height: number, x: number, y: number): number | null {
@@ -133,7 +65,7 @@ function samplePixel(data: Uint8Array, width: number, height: number, x: number,
   return data[row * width + column] ?? null;
 }
 
-function edgeSupport(points: readonly Point[], edges: CvMat): number {
+function edgeSupport(points: readonly Point[], edges: Plane): number {
   const data = edges.data;
   const width = edges.cols;
   const height = edges.rows;
@@ -165,7 +97,7 @@ function edgeSupport(points: readonly Point[], edges: CvMat): number {
   return total === 0 ? 0 : supported / total;
 }
 
-function contrastSupport(points: readonly Point[], gray: CvMat): number {
+function contrastSupport(points: readonly Point[], gray: Plane): number {
   const data = gray.data;
   const width = gray.cols;
   const height = gray.rows;
@@ -220,7 +152,7 @@ function parallelScore(points: readonly Point[]): number {
   return (first + second) / 2;
 }
 
-function evaluateCandidate(points: [Point, Point, Point, Point], method: Candidate["method"], gray: CvMat, edges: CvMat, minAreaRatio: number): Candidate | null {
+function evaluateCandidate(points: [Point, Point, Point, Point], method: Candidate["method"], gray: Plane, edges: Plane, minAreaRatio: number): Candidate | null {
   const areaRatio = polygonArea(points) / (gray.cols * gray.rows);
   if (areaRatio < minAreaRatio || areaRatio > 1.08) return null;
   const edgesScore = edgeSupport(points, edges);
@@ -254,140 +186,111 @@ function retainCandidate(candidates: Candidate[], candidate: Candidate, maximum:
   if (candidates.length > maximum) candidates.length = maximum;
 }
 
-function contourCandidates(cv: CvRuntime, maps: readonly CvMat[], gray: CvMat, combined: CvMat, options: ResolvedOptions, guard: WorkGuard): { candidates: Candidate[]; evaluated: number } {
+/**
+ * Derives the adaptive map's Canny thresholds from the blurred raster's median.
+ *
+ * @param {Plane} blur - The blurred grayscale raster.
+ * @param {number} closeSize - The closing kernel size for the profile.
+ * @returns {{ low: number; high: number; closeSize: number }} The thresholds and closing size.
+ */
+function adaptiveThresholds(blur: Plane, closeSize: number): { low: number; high: number; closeSize: number } {
+  const median = medianLuminance(blur);
+  return { low: Math.max(12, median * 0.1), high: Math.max(55, median * 0.34), closeSize };
+}
+
+/**
+ * Builds the profile's edge maps, in ranking order: adaptive, then fixed and Otsu outside `fast`, then the
+ * Gaussian adaptive threshold in `accurate`.
+ *
+ * With a pool, independent maps run on worker threads while the main thread builds its share; every thread runs
+ * the same OpenCV build on the same bytes, so the maps are identical to building them one after another.
+ *
+ * @param {CvRuntime} cv - The main thread's runtime.
+ * @param {CvMat} blur - The blurred grayscale raster.
+ * @param {ResolvedOptions} options - The resolved profile.
+ * @param {QuadSearch} search - The contour filters.
+ * @param {OpenCvPool|null} pool - The worker pool, or `null` to build every map here.
+ * @param {WorkGuard} guard - The cancellation and deadline guard.
+ * @returns {Promise<EdgeMapResult[]>} The maps in ranking order.
+ */
+async function buildEdgeMaps(cv: CvRuntime, blur: CvMat, blurBytes: Uint8Array, options: ResolvedOptions, search: QuadSearch, pool: OpenCvPool | null, guard: WorkGuard): Promise<EdgeMapResult[]> {
+  const check = (): void => guard.check();
+  if (options.performance === "fast") return [buildEdgeMap(cv, blur, { kind: "adaptive", ...adaptiveThresholds(blur, 3) }, search, check)];
+  const blockSize = Math.min(51, Math.max(15, Math.round(Math.min(blur.rows, blur.cols) / 32) | 1));
+  if (pool === null) {
+    const maps = [...buildGradientMaps(cv, blur, adaptiveThresholds(blur, 5), search, check), buildEdgeMap(cv, blur, { kind: "otsu" }, search, check)];
+    if (options.performance === "accurate") maps.push(buildEdgeMap(cv, blur, { kind: "local", blockSize }, search, check));
+    return maps;
+  }
+
+  const width = blur.cols;
+  const height = blur.rows;
+  if (options.performance === "balanced") {
+    const remote = Promise.all([pool.run<EdgeMapResult>({ type: "map", width, height, map: { kind: "fixed" }, search }, blurBytes, null, guard.signal), pool.run<EdgeMapResult>({ type: "map", width, height, map: { kind: "otsu" }, search }, blurBytes, null, guard.signal)]);
+    remote.catch(ignoreRejection);
+    const local = buildEdgeMap(cv, blur, { kind: "adaptive", ...adaptiveThresholds(blur, 5) }, search, check);
+    const [fixed, otsu] = await guard.race(remote);
+    return [local, fixed, otsu];
+  }
+
+  const middle = Math.floor(height / 2);
+  const halves = Promise.all([pool.run<Uint8Array>({ type: "localRows", width, height, rowStart: 0, rowEnd: middle, blockSize }, blurBytes, null, guard.signal), pool.run<Uint8Array>({ type: "localRows", width, height, rowStart: middle, rowEnd: height, blockSize }, blurBytes, null, guard.signal)]);
+  halves.catch(ignoreRejection);
+  const gradient = buildGradientMaps(cv, blur, adaptiveThresholds(blur, 5), search, check);
+  const [top, bottom] = await guard.race(halves);
+  const thresholded = new Uint8Array(width * height);
+  thresholded.set(top, 0);
+  thresholded.set(bottom, top.length);
+  const remote = Promise.all([pool.run<EdgeMapResult>({ type: "map", width, height, map: { kind: "otsu" }, search }, blurBytes, null, guard.signal), pool.run<EdgeMapResult>({ type: "localFinish", width, height, search }, thresholded, null, guard.signal)]);
+  const [otsu, local] = await guard.race(remote);
+  return [...gradient, otsu, local];
+}
+
+/**
+ * Marks a worker promise as observed, so a failure that arrives after the main thread has already thrown is not
+ * reported as an unhandled rejection; the promise is still awaited, which reports the failure normally.
+ */
+function ignoreRejection(): void {}
+
+function combineMaps(maps: readonly EdgeMapResult[], width: number, height: number): Plane {
+  const data = new Uint8Array(width * height);
+  const words = data.length >>> 2;
+  const combined = new Uint32Array(data.buffer, 0, words);
+  for (const { map } of maps) {
+    const aligned = (map.byteOffset & 3) === 0;
+    if (aligned) {
+      const source = new Uint32Array(map.buffer, map.byteOffset, words);
+      for (let index = 0; index < words; index += 1) combined[index] = (combined[index] ?? 0) | (source[index] ?? 0);
+    }
+    for (let index = aligned ? words << 2 : 0; index < data.length; index += 1) data[index] = (data[index] ?? 0) | (map[index] ?? 0);
+  }
+  return { data, cols: width, rows: height };
+}
+
+function quadPoints(quads: Int32Array, offset: number): [Point, Point, Point, Point] | null {
+  try {
+    return cornersToArray(orderCorners([0, 1, 2, 3].map((index) => ({ x: quads[offset + index * 2] ?? Number.NaN, y: quads[offset + index * 2 + 1] ?? Number.NaN }))));
+  } catch {
+    return null;
+  }
+}
+
+function contourCandidates(maps: readonly EdgeMapResult[], gray: Plane, combined: Plane, options: ResolvedOptions, guard: WorkGuard): { candidates: Candidate[]; evaluated: number } {
   const candidates: Candidate[] = [];
   const diagonal = Math.hypot(gray.cols, gray.rows);
   const maximum = options.performance === "fast" ? 40 : options.performance === "balanced" ? 120 : 220;
-  const epsilonRatios = options.performance === "fast" ? [0.02, 0.04] : options.performance === "balanced" ? [0.012, 0.02, 0.035, 0.055] : [0.008, 0.014, 0.022, 0.035, 0.05, 0.07];
   let evaluated = 0;
-
-  for (const map of maps) {
+  for (const { quads } of maps) {
     guard.check();
-    const contours = new cv.MatVector();
-    let hierarchy: CvMat | null = null;
-    try {
-      hierarchy = new cv.Mat();
-      cv.findContours(map, contours, hierarchy, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE);
-      for (let index = 0; index < contours.size(); index += 1) {
-        if (index % 100 === 0) guard.check();
-        const contour = contours.get(index);
-        try {
-          const contourArea = Math.abs(cv.contourArea(contour, false));
-          if (contourArea < gray.cols * gray.rows * options.minDocumentAreaRatio * 0.7) continue;
-          const perimeter = cv.arcLength(contour, true);
-          if (perimeter < Math.min(gray.cols, gray.rows) * 0.8) continue;
-          const hull = new cv.Mat();
-          try {
-            cv.convexHull(contour, hull, false, true);
-            const hullPerimeter = cv.arcLength(hull, true);
-            for (const epsilonRatio of epsilonRatios) {
-              const approximation = new cv.Mat();
-              try {
-                cv.approxPolyDP(hull, approximation, hullPerimeter * epsilonRatio, true);
-                const points = matPoints(approximation);
-                if (points === null || !cv.isContourConvex(approximation)) continue;
-                evaluated += 1;
-                const candidate = evaluateCandidate(points, "contour", gray, combined, options.minDocumentAreaRatio);
-                if (candidate !== null) retainCandidate(candidates, candidate, maximum, diagonal);
-              } finally {
-                approximation.delete();
-              }
-            }
-          } finally {
-            hull.delete();
-          }
-        } finally {
-          contour.delete();
-        }
-      }
-    } finally {
-      contours.delete();
-      hierarchy?.delete();
+    for (let offset = 0; offset + 8 <= quads.length; offset += 8) {
+      const points = quadPoints(quads, offset);
+      if (points === null) continue;
+      evaluated += 1;
+      const candidate = evaluateCandidate(points, "contour", gray, combined, options.minDocumentAreaRatio);
+      if (candidate !== null) retainCandidate(candidates, candidate, maximum, diagonal);
     }
   }
   return { candidates, evaluated };
-}
-
-function intersectSegments(first: LineSegment, second: LineSegment): Point | null {
-  const x1 = first.start.x;
-  const y1 = first.start.y;
-  const x2 = first.end.x;
-  const y2 = first.end.y;
-  const x3 = second.start.x;
-  const y3 = second.start.y;
-  const x4 = second.end.x;
-  const y4 = second.end.y;
-  const denominator = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4);
-  if (Math.abs(denominator) < 1e-6) return null;
-  return {
-    x: ((x1 * y2 - y1 * x2) * (x3 - x4) - (x1 - x2) * (x3 * y4 - y3 * x4)) / denominator,
-    y: ((x1 * y2 - y1 * x2) * (y3 - y4) - (y1 - y2) * (x3 * y4 - y3 * x4)) / denominator,
-  };
-}
-
-function extremeLines(lines: LineSegment[], low: boolean): LineSegment[] {
-  if (lines.length === 0) return [];
-  const sorted = [...lines].sort((a, b) => a.rho - b.rho);
-  const edgeCount = Math.min(sorted.length, 8);
-  return (low ? sorted.slice(0, edgeCount) : sorted.slice(-edgeCount)).sort((a, b) => b.length - a.length).slice(0, 3);
-}
-
-function lineCandidates(cv: CvRuntime, gray: CvMat, combined: CvMat, options: ResolvedOptions, guard: WorkGuard): { candidates: Candidate[]; evaluated: number } {
-  const result: Candidate[] = [];
-  const linesMat = new cv.Mat();
-  let evaluated = 0;
-  try {
-    cv.HoughLinesP(combined, linesMat, 1, Math.PI / 360, Math.max(35, Math.round(Math.min(gray.cols, gray.rows) * 0.055)), Math.min(gray.cols, gray.rows) * 0.24, Math.min(gray.cols, gray.rows) * 0.035);
-    const horizontal: LineSegment[] = [];
-    const vertical: LineSegment[] = [];
-    const lineData = linesMat.data32S;
-    for (let index = 0; index < linesMat.rows; index += 1) {
-      const offset = index * 4;
-      const start = { x: lineData[offset] ?? 0, y: lineData[offset + 1] ?? 0 };
-      const end = { x: lineData[offset + 2] ?? 0, y: lineData[offset + 3] ?? 0 };
-      const dx = end.x - start.x;
-      const dy = end.y - start.y;
-      const length = Math.hypot(dx, dy);
-      if (length < Math.min(gray.cols, gray.rows) * 0.18) continue;
-      if (Math.abs(dx) >= Math.abs(dy)) {
-        const normal = dx >= 0 ? { x: -dy / length, y: dx / length } : { x: dy / length, y: -dx / length };
-        horizontal.push({ start, end, length, rho: normal.x * (start.x + end.x) * 0.5 + normal.y * (start.y + end.y) * 0.5 });
-      } else {
-        const normal = dy >= 0 ? { x: dy / length, y: -dx / length } : { x: -dy / length, y: dx / length };
-        vertical.push({ start, end, length, rho: normal.x * (start.x + end.x) * 0.5 + normal.y * (start.y + end.y) * 0.5 });
-      }
-    }
-
-    const topLines = extremeLines(horizontal, true);
-    const bottomLines = extremeLines(horizontal, false);
-    const leftLines = extremeLines(vertical, true);
-    const rightLines = extremeLines(vertical, false);
-    const diagonal = Math.hypot(gray.cols, gray.rows);
-    for (const top of topLines) {
-      for (const bottom of bottomLines) {
-        for (const left of leftLines) {
-          for (const right of rightLines) {
-            guard.check();
-            const raw = [intersectSegments(top, left), intersectSegments(top, right), intersectSegments(bottom, right), intersectSegments(bottom, left)];
-            if (raw.some((point) => point === null)) continue;
-            let points: [Point, Point, Point, Point];
-            try {
-              points = cornersToArray(orderCorners(raw as Point[]));
-            } catch {
-              continue;
-            }
-            if (points.some((point) => point.x < -gray.cols * 0.08 || point.y < -gray.rows * 0.08 || point.x > gray.cols * 1.08 || point.y > gray.rows * 1.08)) continue;
-            evaluated += 1;
-            const candidate = evaluateCandidate(points, "lines", gray, combined, options.minDocumentAreaRatio);
-            if (candidate !== null) retainCandidate(result, candidate, 40, diagonal);
-          }
-        }
-      }
-    }
-  } finally {
-    linesMat.delete();
-  }
-  return { candidates: result, evaluated };
 }
 
 function fitSide(points: readonly Point[], start: Point, end: Point): FittedLine {
@@ -409,7 +312,7 @@ function fitSide(points: readonly Point[], start: Point, end: Point): FittedLine
   return { point: center, direction };
 }
 
-function fitEdgeSide(edges: CvMat, start: Point, end: Point): FittedLine {
+function fitEdgeSide(edges: Plane, start: Point, end: Point): FittedLine {
   const length = distance(start, end);
   if (length < 1) return { point: start, direction: { x: end.x - start.x, y: end.y - start.y } };
   const data = edges.data;
@@ -444,7 +347,7 @@ function intersectLines(first: FittedLine, second: FittedLine): Point | null {
   return { x: first.point.x + first.direction.x * scale, y: first.point.y + first.direction.y * scale };
 }
 
-function refineCandidate(candidate: Candidate, edges: CvMat): Candidate {
+function refineCandidate(candidate: Candidate, edges: Plane): Candidate {
   const sides = candidate.points.map((point, index) => fitEdgeSide(edges, point, candidate.points[(index + 1) % 4] ?? point));
   const intersections = [intersectLines(sides[3] ?? sides[0]!, sides[0]!), intersectLines(sides[0]!, sides[1]!), intersectLines(sides[1]!, sides[2]!), intersectLines(sides[2]!, sides[3]!)];
   if (intersections.some((point) => point === null)) return candidate;
@@ -459,7 +362,7 @@ function refineCandidate(candidate: Candidate, edges: CvMat): Candidate {
   return { ...candidate, points: refined };
 }
 
-function frameDetection(gray: CvMat, options: ResolvedOptions): DocumentDetection | null {
+function frameDetection(gray: Plane, options: ResolvedOptions): DocumentDetection | null {
   if (!options.allowFrameFallback) return null;
   let bright = 0;
   let dark = 0;
@@ -470,18 +373,20 @@ function frameDetection(gray: CvMat, options: ResolvedOptions): DocumentDetectio
   const data = gray.data;
   const width = gray.cols;
   const height = gray.rows;
-  for (let index = 0; index < data.length; index += 1) {
-    const value = data[index] ?? 0;
-    sum += value;
-    if (value >= 165) bright += 1;
-    if (value <= 110) {
-      dark += 1;
-      const x = index % width;
-      const y = Math.floor(index / width);
-      const column = Math.min(gridColumns - 1, Math.floor((x * gridColumns) / width));
-      const row = Math.min(gridRows - 1, Math.floor((y * gridRows) / height));
-      const cellIndex = row * gridColumns + column;
-      darkCells[cellIndex] = (darkCells[cellIndex] ?? 0) + 1;
+  const columnCells = new Uint8Array(width);
+  for (let x = 0; x < width; x += 1) columnCells[x] = Math.min(gridColumns - 1, Math.floor((x * gridColumns) / width));
+  for (let y = 0; y < height; y += 1) {
+    const rowCell = Math.min(gridRows - 1, Math.floor((y * gridRows) / height)) * gridColumns;
+    const rowStart = y * width;
+    for (let x = 0; x < width; x += 1) {
+      const value = data[rowStart + x] ?? 0;
+      sum += value;
+      if (value >= 165) bright += 1;
+      if (value <= 110) {
+        dark += 1;
+        const cellIndex = rowCell + (columnCells[x] ?? 0);
+        darkCells[cellIndex] = (darkCells[cellIndex] ?? 0) + 1;
+      }
     }
   }
   const pixels = height * width;
@@ -512,10 +417,10 @@ function frameDetection(gray: CvMat, options: ResolvedOptions): DocumentDetectio
 }
 
 /**
- * Selects a document quadrilateral through contour, line, and whole-frame
- * analysis governed by the resolved performance profile.
+ * Selects a document quadrilateral through contour and whole-frame analysis governed by the resolved
+ * performance profile.
  *
- * @param {DecodedImage} image - The oriented RGBA image raster to analyze.
+ * @param {DecodedImage} image - The oriented RGB image raster to analyze.
  * @param {ResolvedOptions} options - The validated detection thresholds and performance profile.
  * @param {WorkGuard} guard - The operation guard used to enforce cancellation and timeout limits.
  * @returns {Promise<DetectionStats>} Resolves with the accepted detection and total number of evaluated candidates.
@@ -525,26 +430,22 @@ function frameDetection(gray: CvMat, options: ResolvedOptions): DocumentDetectio
 export async function detectCorners(image: DecodedImage, options: ResolvedOptions, guard: WorkGuard): Promise<DetectionStats> {
   const cv = await getOpenCv();
   guard.check();
-  let source: CvMat | null = null;
-  let gray: CvMat | null = null;
-  let maps: CvMat[] = [];
-  let combined: CvMat | null = null;
+  let pool: OpenCvPool | null = null;
+  let blur: CvMat | null = null;
   try {
-    source = cv.matFromArray(image.height, image.width, cv.CV_8UC4, image.data);
-    gray = new cv.Mat();
-    cv.cvtColor(source, gray, cv.COLOR_RGBA2GRAY);
-    const edgeMaps = buildEdgeMaps(cv, gray, options.performance);
-    maps = edgeMaps.maps;
-    combined = edgeMaps.combined;
-    const contours = contourCandidates(cv, maps, gray, combined, options, guard);
-    let candidates = contours.candidates;
-    let evaluated = contours.evaluated;
-    if (options.performance === "accurate" || (candidates[0]?.score ?? 0) < 0.72) {
-      const lines = lineCandidates(cv, gray, combined, options, guard);
-      candidates = [...candidates, ...lines.candidates].sort((a, b) => b.score - a.score);
-      evaluated += lines.evaluated;
-    }
-
+    pool = options.performance === "fast" ? null : acquireOpenCvPool();
+    const smoothed = greyAndBlur(cv, image.data, image.width, image.height, 3);
+    const gray: Plane = { data: smoothed.grey, cols: image.width, rows: image.height };
+    blur = cv.matFromArray(image.height, image.width, cv.CV_8UC1, smoothed.blur);
+    const search: QuadSearch = {
+      minContourArea: gray.cols * gray.rows * options.minDocumentAreaRatio * 0.7,
+      minPerimeter: Math.min(gray.cols, gray.rows) * 0.8,
+      epsilonRatios: options.performance === "fast" ? [0.02, 0.04] : options.performance === "balanced" ? [0.012, 0.02, 0.035, 0.055] : [0.008, 0.014, 0.022, 0.035, 0.05, 0.07],
+    };
+    const maps = await buildEdgeMaps(cv, blur, smoothed.blur, options, search, pool, guard);
+    guard.check();
+    const combined = combineMaps(maps, gray.cols, gray.rows);
+    const { candidates, evaluated } = contourCandidates(maps, gray, combined, options, guard);
     const best = candidates[0];
     if (best !== undefined && best.score >= options.minConfidence) {
       const refined = options.performance === "fast" ? best : refineCandidate(best, combined);
@@ -572,9 +473,7 @@ export async function detectCorners(image: DecodedImage, options: ResolvedOption
     const frame = frameDetection(gray, options);
     return { candidatesEvaluated: evaluated + (frame === null ? 0 : 1), detection: frame === null ? null : { ...frame, candidatesEvaluated: evaluated + 1 } };
   } finally {
-    for (const map of maps) map.delete();
-    combined?.delete();
-    gray?.delete();
-    source?.delete();
+    pool?.release();
+    blur?.delete();
   }
 }

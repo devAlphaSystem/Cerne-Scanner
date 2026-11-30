@@ -143,12 +143,18 @@ async function writeChunk(spool: TemporarySpool, bytes: Uint8Array): Promise<voi
   }
 }
 
+/**
+ * Deletes a scanner-owned temporary file, ignoring any failure of the deletion.
+ *
+ * It runs after the outcome is decided, so a failing unlink must not replace it.
+ *
+ * @param {string} path - The temporary file to delete.
+ * @returns {Promise<void>} Resolves once the attempt settles, successfully or not.
+ */
 async function removeTemporaryFile(path: string): Promise<void> {
   try {
     await unlink(path);
-  } catch {
-    // Cleanup must not replace the primary result.
-  }
+  } catch {}
 }
 
 /**
@@ -176,6 +182,9 @@ function joinChunks(chunks: Uint8Array[], total: number): Uint8Array {
  * Chunks are pulled one at a time and each spooled write is awaited before the next chunk is requested, so the
  * producer is throttled by the slower of memory and disk instead of being drained into an unbounded queue. The
  * accepted size is measured from the bytes that actually arrive, never from a length the producer advertises.
+ *
+ * When capture fails, the spool is closed and removed on a best-effort basis: a failure of that cleanup is
+ * ignored so it never replaces the error being thrown.
  *
  * @param {AsyncIterable<Uint8Array>} source - The `Readable` or async iterable to consume.
  * @param {StreamCaptureSettings} settings - The storage policy, limits, temporary directory, and cancellation signal.
@@ -250,9 +259,7 @@ export async function captureStream(source: AsyncIterable<Uint8Array>, settings:
       if (!closed) {
         try {
           await spool.handle.close();
-        } catch {
-          // Cleanup must not replace the primary error.
-        }
+        } catch {}
       }
       await removeTemporaryFile(spool.path);
     }

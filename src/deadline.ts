@@ -76,6 +76,38 @@ export class WorkGuard {
     }
   }
 
+  /**
+   * Settles with the work, or rejects with the stopping failure as soon as cancellation or the deadline stops
+   * the scan. Work running on another thread keeps running; its eventual result is dropped.
+   *
+   * @param {Promise<T>} work - The pending work.
+   * @returns {Promise<T>} The work's value.
+   * @throws {ScanFailure} If the caller aborted scanning or the deadline elapsed first.
+   */
+  public race<T>(work: Promise<T>): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const stop = (): void => {
+        try {
+          this.check();
+        } catch (error) {
+          reject(error);
+        }
+      };
+      if (this.#controller.signal.aborted) stop();
+      else this.#controller.signal.addEventListener("abort", stop, { once: true });
+      work.then(
+        (value) => {
+          this.#controller.signal.removeEventListener("abort", stop);
+          resolve(value);
+        },
+        (error: unknown) => {
+          this.#controller.signal.removeEventListener("abort", stop);
+          reject(error);
+        },
+      );
+    });
+  }
+
   /** Releases the timer and external abort listener owned by the guard. */
   public dispose(): void {
     if (this.#timeout !== undefined) clearTimeout(this.#timeout);
